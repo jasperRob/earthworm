@@ -26,7 +26,7 @@ impl App {
         let project = project.clone();
         let repo_path = project.path.clone();
         let error_tx = self.action_tx.clone();
-        self.spawn_tracked_job(
+        self.queue_tracked_job(
             Pending::creating_project(&project),
             move || Ok(refresh_worktrees(&repo_path, &error_tx)),
             move |result| JobCompletion::ProjectCreation { project, result },
@@ -66,7 +66,7 @@ impl App {
         let project = project.clone();
         let error_tx = self.action_tx.clone();
 
-        self.spawn_tracked_job(
+        self.queue_tracked_job(
             Pending::new(PendingTarget::Project(project.id), Activity::Updating),
             move || {
                 rename_tmux_sessions(renames)?;
@@ -103,7 +103,7 @@ impl App {
             .collect();
         let error_tx = self.action_tx.clone();
 
-        self.spawn_tracked_job(
+        self.queue_tracked_job(
             Pending::new(PendingTarget::Project(project_id), Activity::Removing),
             move || {
                 for hook in teardowns {
@@ -167,7 +167,7 @@ impl App {
         let session = session.clone();
         let error_tx = self.action_tx.clone();
 
-        self.spawn_tracked_job(
+        self.queue_tracked_job(
             Pending::creating_session(&session),
             move || {
                 if let Some((repo_path, name, path)) = new_worktree {
@@ -227,7 +227,7 @@ impl App {
         });
         let session = session.clone();
 
-        self.spawn_tracked_job(
+        self.queue_tracked_job(
             Pending::new(PendingTarget::Session(session.id), Activity::Updating),
             move || {
                 if let Some((from, to)) = rename {
@@ -263,7 +263,7 @@ impl App {
             project.and_then(|p| Hook::for_session(p.hooks.teardown.as_deref(), session, p));
         let session = session.clone();
         let error_tx = self.action_tx.clone();
-        self.spawn_tracked_job(
+        self.queue_tracked_job(
             Pending::new(PendingTarget::Session(session.id), Activity::Removing),
             move || {
                 if let Some(hook) = teardown {
@@ -293,7 +293,7 @@ impl App {
         let project_id = project.id;
         let repo_path = project.path.clone();
         let wt_path = worktree.path.clone();
-        self.spawn_tracked_job(
+        self.queue_tracked_job(
             Pending::new(
                 PendingTarget::Worktree {
                     project_id,
@@ -320,8 +320,8 @@ impl App {
 
     /// Reconciles the app's in-memory session state with what tmux actually has running.
     ///
-    /// Skipped while any job is pending, as its outcome could not be told apart from a change
-    /// made outside the app. The periodic sync retries on a later tick.
+    /// Skipped while any job is pending, queued or running, as its outcome could not be told apart
+    /// from a change made outside the app. The periodic sync retries on a later tick.
     pub(super) fn start_tmux_sync(&mut self) -> Result<()> {
         if !self.pending.is_empty() {
             return Ok(());

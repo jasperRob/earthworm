@@ -24,6 +24,8 @@ mod handlers;
 mod jobs;
 mod keys;
 
+use jobs::{JobQueue, MAX_CONCURRENT_JOBS};
+
 /// How often tmux is re-synced, to pick up sessions created or killed outside the app. Kept long
 /// as each sync briefly shows a loading indicator, and returning from an attach also syncs.
 const TMUX_SYNC_INTERVAL_SECS: f64 = 30.0;
@@ -42,6 +44,7 @@ pub struct App {
     projects: HashMap<Uuid, Project>,
     sessions: HashMap<Uuid, Session>,
     pending: HashMap<JobId, Pending>,
+    job_queue: JobQueue,
     next_job_id: JobId,
     persist_disabled: bool,
     ticks_since_sync: u64,
@@ -70,6 +73,7 @@ impl App {
             projects: HashMap::default(),
             sessions: HashMap::default(),
             pending: HashMap::default(),
+            job_queue: JobQueue::new(MAX_CONCURRENT_JOBS),
             next_job_id: JobId::default(),
             persist_disabled: false,
             ticks_since_sync: 0,
@@ -215,6 +219,7 @@ impl App {
                     self.pending.remove(&id);
                     // Handled in place, so the job's outcome and its end are broadcast together
                     let outcome = self.handle_job_completion(id, completion);
+                    self.release_job_slot(id);
                     self.broadcast_state()?;
                     outcome
                 }
