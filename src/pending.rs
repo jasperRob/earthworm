@@ -38,6 +38,8 @@ pub struct Pending {
     pub target: PendingTarget,
     pub activity: Activity,
     pub placeholder: Option<Placeholder>,
+    /// Waiting in the job queue for a free slot, rather than running
+    pub queued: bool,
 }
 
 impl Pending {
@@ -46,6 +48,7 @@ impl Pending {
             target,
             activity,
             placeholder: None,
+            queued: false,
         }
     }
 
@@ -54,6 +57,7 @@ impl Pending {
             target: PendingTarget::Project(project.id),
             activity: Activity::Creating,
             placeholder: Some(Placeholder::Project(project.clone())),
+            queued: false,
         }
     }
 
@@ -62,6 +66,7 @@ impl Pending {
             target: PendingTarget::Session(session.id),
             activity: Activity::Creating,
             placeholder: Some(Placeholder::Session(session.clone())),
+            queued: false,
         }
     }
 }

@@ -38,6 +38,8 @@ use uuid::Uuid;
 
 const SPINNER_FRAMES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 const SPINNER_FRAME_MS: u128 = 80;
+/// Shown in place of the spinner on rows whose job is waiting in the job queue
+const QUEUED_ICON: char = '…';
 const SESSION_GLYPH: char = '●';
 const WORKTREE_GLYPH: char = '○';
 /// How much of the selected row's path the footer keeps before leaving out action hints
@@ -101,6 +103,8 @@ pub struct Home {
     session_history: VecDeque<Session>,
     session_history_index: usize,
     pending: HashMap<PendingTarget, Activity>,
+    /// Pending targets whose job is waiting in the job queue rather than running
+    queued: HashSet<PendingTarget>,
     spinner_start: Instant,
     home_dir: Option<String>,
 }
@@ -123,29 +127,46 @@ impl Home {
             session_history: VecDeque::new(),
             session_history_index: usize::default(),
             pending: HashMap::default(),
+            queued: HashSet::default(),
             spinner_start: Instant::now(),
             home_dir: BaseDirs::new().map(|dirs| dirs.home_dir().to_string_lossy().into_owned()),
         }
     }
 
-    /// The activity running on an entry, on the project it belongs to, or, for a project, on
-    /// creating one of its sessions
-    fn row_activity(&self, entry: &ListEntry) -> Option<Activity> {
-        let related = match entry {
+    /// The pending target whose activity shows on an entry: the entry itself, the project it
+    /// belongs to, or, for a project, the creation of one of its sessions
+    fn row_pending_target(&self, entry: &ListEntry) -> Option<PendingTarget> {
+        let own = entry.target();
+        if self.pending.contains_key(&own) {
+            return Some(own);
+        }
+        match entry {
             ListEntry::ProjectSession(p, _) | ListEntry::AvailableWorktree(p, _) => {
-                self.pending.get(&PendingTarget::Project(p.id))
+                Some(PendingTarget::Project(p.id)).filter(|t| self.pending.contains_key(t))
             }
             // Pending session placeholders are already listed under their project
             ListEntry::Project(p) => self.list_entries.iter().find_map(|e| match e {
-                ListEntry::ProjectSession(sp, s) if sp.id == p.id => self
-                    .pending
-                    .get(&PendingTarget::Session(s.id))
-                    .filter(|activity| **activity == Activity::Creating),
+                ListEntry::ProjectSession(sp, s) if sp.id == p.id => {
+                    Some(PendingTarget::Session(s.id))
+                        .filter(|t| self.pending.get(t) == Some(&Activity::Creating))
+                }
                 _ => None,
             }),
             ListEntry::Session(_) => None,
-        };
-        self.pending.get(&entry.target()).or(related).copied()
+        }
+    }
+
+    /// The activity running or queued on an entry, on the project it belongs to, or, for a
+    /// project, on creating one of its sessions
+    fn row_activity(&self, entry: &ListEntry) -> Option<Activity> {
+        self.row_pending_target(entry)
+            .and_then(|target| self.pending.get(&target).copied())
+    }
+
+    /// Whether the activity shown on an entry is still waiting in the job queue
+    fn row_is_queued(&self, entry: &ListEntry) -> bool {
+        self.row_pending_target(entry)
+            .is_some_and(|target| self.queued.contains(&target))
     }
 
     fn selected_entry(&self) -> Option<&ListEntry> {
@@ -642,6 +663,11 @@ impl Component for Home {
             }
             Action::StateUpdated(mut projects, mut sessions, pending) => {
                 apply_placeholders(&mut projects, &mut sessions, &pending);
+                self.queued = pending
+                    .iter()
+                    .filter(|p| p.queued)
+                    .map(|p| p.target.clone())
+                    .collect();
                 self.pending = pending
                     .into_iter()
                     .map(|p| (p.target, p.activity))
@@ -792,7 +818,10 @@ impl Component for Home {
             .map(|(i, entry)| {
                 let line = self.entry_line(entry, self.list_entries.get(i + 1));
                 match self.row_activity(entry) {
-                    Some(activity) => ListItem::new(with_activity(line, spinner, activity)),
+                    Some(_) if self.row_is_queued(entry) => {
+                        ListItem::new(with_status(line, QUEUED_ICON, "queued"))
+                    }
+                    Some(activity) => ListItem::new(with_status(line, spinner, activity)),
                     None => ListItem::new(line),
                 }
             })
@@ -940,10 +969,10 @@ fn truncate_start(text: &str, width: usize) -> String {
     format!("…{tail}")
 }
 
-/// Dims a row and marks it with the activity running on it
-fn with_activity(line: Line<'_>, spinner: char, activity: Activity) -> Line<'_> {
+/// Dims a row and marks it with the status of the job on it
+fn with_status(line: Line<'_>, icon: char, status: impl std::fmt::Display) -> Line<'_> {
     let mut line = line.patch_style(Modifier::DIM);
-    line.push_span(Span::raw(format!("  {spinner} {activity}")));
+    line.push_span(Span::raw(format!("  {icon} {status}")));
     line
 }
 
@@ -1183,6 +1212,63 @@ mod tests {
         assert!(home.selected_is_pending());
         home.update(Action::CmdDeleteItem).unwrap();
         assert!(matches!(home.popup_state, PopupState::Closed));
+    }
+
+    fn queued(target: PendingTarget, activity: Activity) -> Pending {
+        Pending {
+            queued: true,
+            ..Pending::new(target, activity)
+        }
+    }
+
+    #[test]
+    fn test_queued_row_is_blocked_like_a_running_one() {
+        let session = session(None);
+        let mut home = home(
+            Vec::new(),
+            vec![session.clone()],
+            vec![queued(
+                PendingTarget::Session(session.id),
+                Activity::Removing,
+            )],
+        );
+        select_session(&mut home, session.id);
+        assert!(home.selected_is_pending());
+        home.update(Action::CmdDeleteItem).unwrap();
+        assert!(matches!(home.popup_state, PopupState::Closed));
+    }
+
+    #[test]
+    fn test_draw_shows_queued_and_running_rows_apart() {
+        let alpha = named_session("alpha");
+        let beta = named_session("beta");
+        let mut home = home(
+            Vec::new(),
+            vec![alpha.clone(), beta.clone()],
+            vec![
+                Pending::new(PendingTarget::Session(alpha.id), Activity::Removing),
+                queued(PendingTarget::Session(beta.id), Activity::Removing),
+            ],
+        );
+        let rows = render(&mut home, 40, 8);
+        assert!(rows[2].ends_with(" removing"), "{}", rows[2]);
+        assert!(!rows[2].contains("queued"), "{}", rows[2]);
+        assert!(rows[3].ends_with("… queued"), "{}", rows[3]);
+    }
+
+    #[test]
+    fn test_project_sessions_inherit_queued_project_activity() {
+        let project = project();
+        let session = session(Some(project.id));
+        let home = home(
+            vec![project.clone()],
+            vec![session.clone()],
+            vec![queued(
+                PendingTarget::Project(project.id),
+                Activity::Removing,
+            )],
+        );
+        assert!(home.list_entries.iter().all(|e| home.row_is_queued(e)));
     }
 
     #[test]
